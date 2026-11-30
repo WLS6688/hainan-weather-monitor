@@ -2248,6 +2248,12 @@ def mode_poll():
 
     # 抓取异常自告警（容忍偶发失败，避免凌晨维护窗口/境外链路抖动误报）
     FAIL_TOLERANCE = 3  # 连续 3 轮（约 30 分钟）失败才告警，偶发抖动不触发
+    _now_bj = datetime.now(BEIJING)
+    if 1.0 <= _now_bj.hour + _now_bj.minute / 60.0 < 4.5:
+        # 凌晨免打扰：官方接口例行维护集中在 02:15 前后、几分钟自愈（实测 0.5~6 分钟），
+        # 把门槛临时提到 12 轮（约 2 小时），维护抖动不告警也不跟发恢复通知；
+        # 故障若持续出窗或超过 2 小时（如证书过期类真故障），立即按原逻辑报警。
+        FAIL_TOLERANCE = 12
     fs = state.get("fail_streak", 0) or 0
     fs = fs + 1 if errors else 0
     if fs != (state.get("fail_streak", 0) or 0):
