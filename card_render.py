@@ -670,6 +670,82 @@ def render_transition_card(kind, alert, prev_level=None, track=None):
     return _save_bytes(img)
 
 
+LEVEL_BG = {
+    "红色": ((122, 24, 24), (163, 45, 45), (194, 90, 90)),
+    "橙色": ((122, 52, 0), (180, 83, 9), (217, 138, 58)),
+    "黄色": ((91, 68, 0), (138, 106, 0), (184, 148, 42)),
+    "蓝色": ((18, 62, 102), (30, 92, 153), (58, 127, 191)),
+}
+
+
+def render_risk_brief(level, type_, issuer, tstr, pills, defense, typhoon=None):
+    """风险简报卡（iOS 风格，背景随最高预警等级变色），返回 PNG bytes。
+
+    pills  : [(label, value), ...]  数据胶囊
+    defense: str  防御指引正文（自动折行）
+    typhoon: str 或 None  台风提示条
+    """
+    c = LEVEL_BG.get(level, LEVEL_BG["蓝色"])
+    MX = 60
+    dlines = wrap_cn(defense, 24) if defense else []
+    tl = wrap_cn(typhoon, 27) if typhoon else []
+    n = len(pills or [])
+    pills_h = 136 if n else 0
+    ty_h = (34 + len(tl) * 38 + 20) if tl else 0
+    dh = (120 + len(dlines) * 52 + 36) if dlines else 0
+    H = max(720, 56 + 54 + 44 + 98 + 66 + pills_h
+            + (ty_h + 26 if tl else 0) + (dh + 30 if dh else 0) + 56 + 24)
+    img = vgrad(W, H, *c)
+    d = ImageDraw.Draw(img, "RGBA")
+    y = 56
+
+    d.text((MX, y), "澄迈 · 风险简报", font=_fr(24), fill=(255, 255, 255, 210), anchor="la")
+    d.text((W - MX, y), tstr, font=_fr(24), fill=(255, 255, 255, 170), anchor="ra")
+    y += 54
+    d.text((MX, y), "当前最高", font=_fr(26), fill=(255, 255, 255, 200), anchor="la")
+    y += 44
+    d.text((MX, y), f"{level}{type_}", font=_fb(74), fill=(255, 255, 255, 255), anchor="la")
+    y += 98
+    d.text((MX, y), f"{issuer} · {tstr}", font=_fr(30), fill=(255, 255, 255, 222), anchor="la")
+    y += 66
+
+    if n:
+        gap = 18
+        pw = min((W - 2 * MX - gap * (n - 1)) / n, 420)
+        for i, (lab, val) in enumerate(pills):
+            x = MX + i * (pw + gap)
+            d.rounded_rectangle([x, y, x + pw, y + 108], radius=22, fill=(255, 255, 255, 40))
+            d.text((x + 26, y + 22), lab, font=_fr(24), fill=(255, 255, 255, 185), anchor="la")
+            d.text((x + 26, y + 58), val, font=_fb(34), fill=(255, 255, 255, 255), anchor="la")
+        y += pills_h
+
+    if tl:
+        bh = 34 + len(tl) * 38 + 20
+        d.rounded_rectangle([MX, y, W - MX, y + bh], radius=18, fill=(255, 120, 90, 62))
+        d.ellipse([MX + 28, y + 26, MX + 44, y + 42], fill=(255, 158, 128, 255))
+        for i, ln in enumerate(tl):
+            d.text((MX + 60, y + 22 + i * 38), ln, font=_fr(27),
+                   fill=(255, 236, 230, 255), anchor="la")
+        y += bh + 26
+
+    if dlines:
+        PADX = 46
+        d.rounded_rectangle([MX, y, W - MX, y + dh], radius=24, fill=(255, 255, 255, 28))
+        d.text((MX + PADX, y + 32), "防御指引 · 物流园区", font=_fr(26),
+               fill=(255, 255, 255, 200), anchor="la")
+        for i, ln in enumerate(dlines):
+            d.text((MX + PADX, y + 92 + i * 52), ln, font=_fr(29),
+                   fill=(255, 255, 255, 240), anchor="la")
+        y += dh + 30
+
+    d.text((W // 2, y), "数据：中央气象台 · Open-Meteo", font=_fr(22),
+           fill=(255, 255, 255, 165), anchor="ma")
+    y += 56
+
+    img = img.crop((0, 0, W, int(min(y, H))))
+    return _save_bytes(img)
+
+
 if __name__ == "__main__":
     # 仅供本地快速自测（非生产路径）
     a = [{"level": "橙色", "type": "台风", "issuer": "海南省气象台", "time": "10-30 14:20",
