@@ -827,14 +827,26 @@ def wechat_template_card(card):
 
 
 def push_tier(a):
-    """返回预警的即时推送档位：'red' / 'orange' / None（蓝黄及海上不即时推送）。"""
+    """返回预警的即时推送档位。
+
+    规则（2026-12-03 调整）：
+      - 台风：任意等级都推（blue/yellow/orange/red），不再等橙以上；
+      - 暴雨黄色：yellow_still（静默卡：发群不 @，因为暴雨渐进致灾、需提前量）；
+      - 其余灾种：仅红/橙；蓝/黄不即时推（只进简报，但简报触发也看橙色）。
+    """
     if not should_push(a):
         return None
-    if a["level"] == "红色":
+    lv = a["level"]
+    if a.get("type") == "台风":
+        return {"红色": "red", "橙色": "orange",
+                "黄色": "yellow", "蓝色": "blue"}.get(lv, "yellow")
+    if a.get("type") == "暴雨" and lv == "黄色":
+        return "yellow_still"
+    if lv == "红色":
         return "red"
-    if a["level"] == "橙色":
+    if lv == "橙色":
         return "orange"
-    return None  # 蓝/黄/海上：仅进入每日报告，不弹群消息
+    return None  # 蓝/黄（非台风、非暴雨黄）：仅进简报展示，不弹群
 
 
 def quiet_hours_now():
@@ -854,14 +866,17 @@ def alert_notify_level(items):
     否则一场台风下来 24 次 @all 会把全员提醒的价值稀释成噪音。
     """
     has_red = any(a["level"] == "红色" for a, _ in items)
+    has_orange = any(a["level"] == "橙色" for a, _ in items)
     any_repeat = any(r for _, r in items)
     if has_red and not any_repeat:
         return "L3"
     if has_red:
         return "L2"          # 红色持续提醒
-    if any_repeat:
-        return "L1"          # 橙色持续提醒：只发卡片
-    return "L2"              # 橙色首现 / 内容变动
+    if has_orange:
+        if any_repeat:
+            return "L1"      # 橙色持续提醒：只发卡片
+        return "L2"          # 橙色首现 / 内容变动
+    return "L1"              # 仅黄/蓝（台风低级别、暴雨黄色静默卡）：只发卡不 @
 
 
 def imminent_notify_level(remain, escalated):
@@ -2296,8 +2311,8 @@ def mode_poll():
         caught_up_today = state.get("last_daily_report_date") == bj.strftime("%Y-%m-%d")
         if (not caught_up_today and WEBHOOK
                 and (bj.hour, bj.minute) >= DAILY_CATCHUP_AFTER):
-            log(f"检测到今日每日报告尚未发送（当前北京时间 {bj:%H:%M}），本轮补发")
-            mode_daily()
+            log(f"检测到今日简报尚未发送（当前北京时间 {bj:%H:%M}），本轮补发")
+            mode_brief()
     except Exception as e:
         log("每日报告补发失败:", repr(e))
 
@@ -2522,6 +2537,172 @@ def build_daily_card_image(active):
         return None
 
 
+_BRIEF_ORDER = {"红色": 4, "橙色": 3, "黄色": 2, "蓝色": 1}
+
+
+def _brief_top(alerts):
+    alerts = [a for a in alerts if a]
+    if not alerts:
+        return "蓝色", None
+    top = max(alerts, key=lambda a: _BRIEF_ORDER.get(a["level"], 0))
+    return top["level"], top
+
+
+def _brief_pills(a):
+    """保守抽取关键数据：抽不到就不放，绝不瞎编。"""
+    pills = []
+    t = a.get("type") or ""
+    text = f"{a.get('headline') or ''} {a.get('description') or ''}"
+    if t == "暴雨":
+        m = re.search(r"(\d{2,3}(?:\.\d)?)\s*(?:毫米|mm)", text)
+        if m:
+            pills.append(("降雨", m.group(1) + " mm"))
+    if t in ("暴雨", "大风", "台风"):
+        m = re.search(r"(\d{1,2}(?:\s*[-~]\s*\d{1,2})?)\s*级", text)
+        if m:
+            pills.append(("风力", m.group(1).replace(" ", "") + " 级"))
+    if len(pills) < 2:
+        pills.append(("等级", a.get("level") or "—"))
+    if len(pills) < 3:
+        eff = short_eff(a.get("effective")) or ""
+        if eff:
+            pills.append(("发布", eff))
+    return pills[:3]
+
+
+def _brief_ty_hint():
+    try:
+        for hint in (typhoon_outlook(), disturbance_outlook()):
+            real = [h for h in (hint or []) if not any(k in h for k in EMPTY_HINT_WORDS)]
+            if real:
+                return re.sub(r"^(台风趋势提示|热带扰动监测|热带扰动提示)\s*[：:]?\s*",
+                              "", real[0].lstrip("> ").strip())
+    except Exception as e:
+        log("趋势提示获取失败:", repr(e))
+    return None
+
+
+def _maybe_heartbeat(state):
+    """整周零推送 + 周一 -> 一条纯文本周报（无事才发）。"""
+    bj = datetime.now(BEIJING)
+    if bj.weekday() != 0:
+        return
+    today = bj.strftime("%Y-%m-%d")
+    if state.get("last_heartbeat_date") == today:
+        return
+    cutoff = (bj - timedelta(days=7)).timestamp()
+    had = False
+    try:
+        with open(PUSH_LOG, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                    ts = datetime.strptime(r.get("ts", ""), "%Y-%m-%d %H:%M:%S") \
+                        .replace(tzinfo=BEIJING).timestamp()
+                    if ts >= cutoff:
+                        had = True
+                        break
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    if had:
+        log("近7天有推送，跳过心跳")
+        return
+    week_ago = (bj - timedelta(days=7)).strftime("%m-%d")
+    ok = wechat_text(f"本周（{week_ago} ~ {bj.strftime('%m-%d')}）澄迈无天气预警。")
+    if ok:
+        record_push("heartbeat", msgtype="text", extra={})
+        state["last_heartbeat_date"] = today
+        save_state(state)
+        commit_state()
+        log("周报心跳已发送")
+
+
+def mode_brief():
+    """风险简报：有事才发（橙以上或台风），无事静默；周一补心跳。"""
+    if another_run_active():
+        return
+    state = load_state()
+    sync_from_remote(state)
+    today = datetime.now(BEIJING).strftime("%Y-%m-%d")
+    if state.get("last_daily_report_date") == today:
+        log("今日简报已推送，跳过")
+        return
+
+    try:
+        active, errors = collect()
+    except Exception as e:
+        log("collect 异常:", repr(e))
+        active, errors = [], [f"collect 异常: {e}"]
+    land = [a for a in active if not a["is_sea"]]
+    trigger = [a for a in land
+               if _BRIEF_ORDER.get(a["level"], 0) >= 3 or a.get("type") == "台风"]
+    ty_hint = _brief_ty_hint()
+
+    if not trigger and not ty_hint:
+        log("今日无触发级预警（无橙以上、无台风），简报静默")
+        _maybe_heartbeat(state)
+        return
+
+    bj = datetime.now(BEIJING)
+    level, top = _brief_top(trigger) if trigger else ("蓝色", None)
+    sent = False
+
+    if top:
+        type_ = top.get("type") or ""
+        issuer = top.get("issuer") or top.get("region") or ""
+        tstr = short_eff(top.get("effective")) or bj.strftime("%m-%d %H:%M")
+        pills = _brief_pills(top)
+        defense = ""
+        try:
+            from card_render import level_advice_park
+            defense = level_advice_park(top)
+        except Exception:
+            defense = ""
+        try:
+            from card_render import render_risk_brief
+            png = render_risk_brief(level, type_, issuer, tstr, pills, defense,
+                                    typhoon=ty_hint)
+            if png and wechat_image(png):
+                sent = True
+                record_push("brief_card", msgtype="image",
+                            extra={"level": level, "type": type_, "n": len(trigger)})
+        except Exception as e:
+            log("风险简报卡渲染/发送失败，回退文本:", repr(e))
+
+        if not sent:
+            rows = "；".join(f"{a['level']}{a['type']}" for a in trigger[:6])
+            md = [f"> **【澄迈风险简报】{bj.strftime('%m-%d %H:%M')}**",
+                  f"> 生效：{rows or '—'}"]
+            if defense:
+                md.append(f"> 防御：{defense}")
+            if ty_hint:
+                md.append(f"> 台风：{ty_hint}")
+            sent = wechat_markdown("\n".join(md))
+
+        if sent:
+            wechat_markdown(f"▶ [预警详情·点击查看]({WARN_DETAIL_URL})")
+    else:
+        sent = wechat_text(
+            f"【澄迈风险简报】{bj.strftime('%m-%d %H:%M')} ｜ 台风：{ty_hint}\n"
+            f"关注台风动态，提前做好防台准备。")
+        if sent:
+            record_push("brief_text", msgtype="text", extra={"ty": ty_hint})
+
+    # 台风路径：沿用现有官方 news_notice 卡逻辑（可点、原图）
+    try:
+        check_typhoon_card(state)
+    except Exception as e:
+        log("台风路径卡异常:", repr(e))
+
+    if sent:
+        state["last_daily_report_date"] = today
+        save_state(state)
+        commit_state()
+    log(f"风险简报完成：触发 {len(trigger)} 条，发送={'成功' if sent else '失败'}")
+
+
 def mode_daily():
     if another_run_active():
         return
@@ -2661,7 +2842,7 @@ def mode_daily():
 if __name__ == "__main__":
     mode = sys.argv[sys.argv.index("--mode") + 1] if "--mode" in sys.argv else "poll"
     if mode == "daily":
-        mode_daily()
+        mode_brief()
     elif mode == "export":
         # 导出推送历史：python3 monitor.py --mode export [--format csv|md]
         fmt = (sys.argv[sys.argv.index("--format") + 1]
