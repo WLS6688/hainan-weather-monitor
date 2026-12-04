@@ -150,3 +150,4 @@
 {"ts": "2026-12-03 02:22:39", "kind": "daily_card", "msgtype": "image", "active": 0, "land": 0, "typhoon": 0}
 {"ts": "2026-12-04 06:12:48", "kind": "daily_card", "msgtype": "image", "active": 0, "land": 0, "typhoon": 0}
 {"ts": "2026-12-04 22:11:55", "kind": "error", "msgtype": "markdown", "fail_streak": 3, "errors": ["区县 澄迈(469023) 获取失败", "省级(46) 获取失败"], "ok": true}
+{"ts": "2026-12-05 02:01:17", "kind": "recovered", "msgtype": "markdown", "ok": true}
