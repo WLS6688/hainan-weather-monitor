@@ -2308,7 +2308,7 @@ def mode_poll():
     # 这里让每一轮成功的 poll 都检查一次，把"1 次机会"变成"144 次机会"。
     try:
         bj = datetime.now(BEIJING)
-        caught_up_today = state.get("last_daily_report_date") == bj.strftime("%Y-%m-%d")
+        caught_up_today = state.get("last_brief_date") == bj.strftime("%Y-%m-%d")
         if (not caught_up_today and WEBHOOK
                 and (bj.hour, bj.minute) >= DAILY_CATCHUP_AFTER):
             log(f"检测到今日简报尚未发送（当前北京时间 {bj:%H:%M}），本轮补发")
@@ -2626,7 +2626,7 @@ def mode_brief():
     state = load_state()
     sync_from_remote(state)
     today = datetime.now(BEIJING).strftime("%Y-%m-%d")
-    if state.get("last_daily_report_date") == today:
+    if state.get("last_brief_date") == today:
         log("今日简报已推送，跳过")
         return
 
@@ -2697,7 +2697,7 @@ def mode_brief():
         log("台风路径卡异常:", repr(e))
 
     if sent:
-        state["last_daily_report_date"] = today
+        state["last_brief_date"] = today
         save_state(state)
         commit_state()
     log(f"风险简报完成：触发 {len(trigger)} 条，发送={'成功' if sent else '失败'}")
