@@ -267,6 +267,7 @@ STATE_FILE = "state.json"
 META_STATE_KEYS = {"last_daily_report_date", "last_error_alert", "had_errors",
                    "fail_streak", "imminent_alerted", "disturbance_alerted",
                    "last_brief_date", "last_heartbeat_date", "last_weekly_report_date",
+                   "last_monthly_report_month",
                    "_dist_last_check", "_last_crash"}
 PUSH_LOG = "data/push_log.jsonl"   # 推送审计日志（JSONL，逐条追加，可溯源）
 ARCHIVE_DIR = "data/archive"       # 供人阅读的月度归档（Markdown，随仓库提交）
@@ -2356,6 +2357,12 @@ def mode_poll():
     except Exception as e:
         log("周自检报告失败:", repr(e))
 
+    # 每月初一次统计月报（1 日 08:00 后，发运维私有通道）
+    try:
+        _maybe_monthly_report(state)
+    except Exception as e:
+        log("月度统计报告失败:", repr(e))
+
 
 def pick_primary_typhoon():
     """返回对海南影响最直接的活跃台风 det（dict，含 cn 字段），无则返回 None。"""
@@ -2780,6 +2787,161 @@ def _maybe_weekly_report(state):
     save_state(state)
     commit_state()
     log("周自检报告已发送")
+
+
+def _month_run_counts(prev_start, month_start):
+    """精确统计某月 Actions 运行成败次数（成功/失败）。
+
+    注意：GitHub API 的 total_count 带过滤条件时会截断在 2500，月度直查会失真；
+    但 `created=日..日` 区间语法精确，故按日求和。返回 (ok_n, fail_n)。
+    """
+    tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    hdrs = {"User-Agent": HEADERS["User-Agent"],
+            "Accept": "application/vnd.github+json"}
+    if tok:
+        hdrs["Authorization"] = "Bearer " + tok
+    repo = os.environ.get("GITHUB_REPOSITORY", "WLS6688/hainan-weather-monitor")
+
+    def _day(status, ds):
+        u = (f"https://api.github.com/repos/{repo}/actions/runs"
+             f"?per_page=1&status={status}&created={ds}..{ds}")
+        return int(json.loads(http_get(u, hdrs, timeout=15)).get("total_count", 0))
+
+    ok_n = fail_n = 0
+    day = prev_start
+    while day < month_start:
+        ds = day.strftime("%Y-%m-%d")
+        try:
+            ok_n += _day("success", ds)
+            fail_n += _day("failure", ds)
+        except Exception as e:
+            log(f"月度统计 {ds} 获取失败:", repr(e))
+        day += timedelta(days=1)
+    return ok_n, fail_n
+
+
+def _maybe_monthly_report(state):
+    """每月初（1 日 08:00 后，3 日前自动补发）发上月统计月报到 ALERT_WEBHOOK（运维私有通道）。
+
+    内容：上月 Actions 运行成败与成功率、失败明细、预警推送统计（按类型/等级）、
+    抓取异常次数、Token 倒计时。
+    """
+    if not ALERT_WEBHOOK:
+        return
+    bj = datetime.now(BEIJING)
+    month_start = bj.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    first_send = month_start.replace(hour=8)        # 1 日 08:00 后才发
+    if bj < first_send:
+        return
+    prev_start = (month_start - timedelta(days=1)).replace(day=1)
+    report_month = prev_start.strftime("%Y-%m")
+    if state.get("last_monthly_report_month") == report_month:
+        return
+
+    m_start = prev_start.strftime("%Y-%m-%d")
+    m_end_full = (month_start - timedelta(days=1)).strftime("%Y-%m-%d")
+    m_end = (month_start - timedelta(days=1)).strftime("%m-%d")
+    lines = [f"【运维·月度统计】{prev_start.strftime('%Y-%m')}（{prev_start.strftime('%m-%d')} ~ {m_end}）"]
+
+    # ---- 1) 上月 Actions 运行统计（按日求和，精确）----
+    try:
+        ok_n, fail_n = _month_run_counts(prev_start, month_start)
+        total = ok_n + fail_n
+        rate = f"{ok_n / total * 100:.1f}%" if total else "—"
+        lines.append(f"- Actions 运行：成功 {ok_n} 次 / 失败 {fail_n} 次（成功率 {rate}）")
+        if fail_n:
+            tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+            hdrs = {"User-Agent": HEADERS["User-Agent"],
+                    "Accept": "application/vnd.github+json"}
+            if tok:
+                hdrs["Authorization"] = "Bearer " + tok
+            repo = os.environ.get("GITHUB_REPOSITORY", "WLS6688/hainan-weather-monitor")
+            d = json.loads(http_get(
+                f"https://api.github.com/repos/{repo}/actions/runs"
+                f"?per_page=5&status=failure&created={m_start}..{m_end_full}", hdrs, timeout=15))
+            for r in d.get("workflow_runs", []):
+                try:
+                    dt = datetime.strptime(r.get("created_at", "")[:19], "%Y-%m-%dT%H:%M:%S") \
+                        .replace(tzinfo=timezone.utc).astimezone(BEIJING)
+                    t = dt.strftime("%m-%d %H:%M")
+                except Exception:
+                    t = r.get("created_at", "")[5:16].replace("T", " ")
+                lines.append(f"  · #{r.get('run_number')} {t}")
+    except Exception as e:
+        log("月度统计：Actions 统计获取失败:", repr(e))
+        lines.append("- Actions 运行：统计获取失败（见 Actions 日志）")
+
+    # ---- 2) 上月推送统计（push_log）----
+    WARN_KINDS = ("alert", "brief_card", "brief_text", "imminent", "upgraded",
+                  "downgraded", "lifted", "alert_card", "alert_track_image",
+                  "typhoon_card")
+    kind_cnt, level_cnt, type_cnt = {}, {}, {}
+    err_cnt = other_cnt = 0
+    try:
+        t0 = prev_start.timestamp()
+        t1 = month_start.timestamp()
+        with open(PUSH_LOG, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                    ts = datetime.strptime(r.get("ts", ""), "%Y-%m-%d %H:%M:%S") \
+                        .replace(tzinfo=BEIJING).timestamp()
+                    if not (t0 <= ts < t1):
+                        continue
+                    k = r.get("kind", "?")
+                    if k in ("weekly_report", "monthly_report"):
+                        continue
+                    if k in WARN_KINDS:
+                        kind_cnt[k] = kind_cnt.get(k, 0) + 1
+                        ex = r.get("extra") or {}
+                        lv = ex.get("level")
+                        ty = ex.get("type")
+                        if lv:
+                            level_cnt[lv] = level_cnt.get(lv, 0) + 1
+                        if ty:
+                            type_cnt[ty] = type_cnt.get(ty, 0) + 1
+                    elif k == "error":
+                        err_cnt += 1
+                    else:
+                        other_cnt += 1
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    warn_total = sum(kind_cnt.values())
+    lines.append(f"- 预警推送：{warn_total} 条" +
+                 (f"（{ '，'.join(f'{k}×{v}' for k, v in sorted(kind_cnt.items())) }）"
+                  if warn_total else "（本月无预警推送）"))
+    if type_cnt:
+        lines.append("  · 灾种：" + "，".join(f"{k}×{v}" for k, v in
+                     sorted(type_cnt.items(), key=lambda x: -x[1])))
+    if level_cnt:
+        lines.append("  · 等级：" + "，".join(f"{k}×{v}" for k, v in
+                     sorted(level_cnt.items(), key=lambda x: -x[1])))
+    if other_cnt:
+        lines.append(f"- 其他记录：{other_cnt} 条（旧日报/心跳/恢复等非预警）")
+    lines.append(f"- 抓取异常告警：{err_cnt} 次 ｜ 当前连续失败 {state.get('fail_streak', 0)} 轮")
+
+    # ---- 3) Token 倒计时（fine-grained PAT 有效期；换 token 时同步改这里）----
+    days_left = "?"
+    try:
+        exp = datetime.strptime("2027-01-04", "%Y-%m-%d").replace(tzinfo=BEIJING)
+        days_left = str(max(0, (exp - bj).days))
+    except Exception:
+        pass
+    lines.append(f"- GitHub Token：有效至 2027-01-04（剩余 {days_left} 天）")
+    if not state.get("fail_streak"):
+        lines.append("- 结论：✅ 月度运行正常")
+    else:
+        lines.append("- 结论：⚠️ 当前存在连续失败，请排查")
+
+    alert_notify("\n".join(lines))
+    record_push("monthly_report", msgtype="text",
+                extra={"month": report_month, "warn": warn_total, "err": err_cnt})
+    state["last_monthly_report_month"] = report_month
+    save_state(state)
+    commit_state()
+    log("月度统计报告已发送")
 
 
 def mode_brief():
