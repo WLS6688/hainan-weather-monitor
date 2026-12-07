@@ -158,3 +158,4 @@
 {"ts": "2026-12-07 09:01:05", "kind": "recovered", "msgtype": "markdown", "ok": true}
 {"ts": "2026-12-07 09:11:10", "kind": "heartbeat", "msgtype": "text"}
 {"ts": "2026-12-07 10:54:35", "kind": "weekly_report", "msgtype": "text", "runs_ok": 2467, "runs_fail": 11, "push_total": 12, "err": 4}
+{"ts": "2026-12-07 11:21:33", "kind": "monthly_report", "msgtype": "text", "month": "2026-11", "warn": 0, "err": 11}
