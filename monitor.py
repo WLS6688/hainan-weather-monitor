@@ -2841,15 +2841,14 @@ def _maybe_monthly_report(state):
     m_start = prev_start.strftime("%Y-%m-%d")
     m_end_full = (month_start - timedelta(days=1)).strftime("%Y-%m-%d")
     m_end = (month_start - timedelta(days=1)).strftime("%m-%d")
-    lines = [f"【运维·月度统计】{prev_start.strftime('%Y-%m')}（{prev_start.strftime('%m-%d')} ~ {m_end}）"]
+    pp_start = (prev_start - timedelta(days=1)).replace(day=1)   # 上上月起点（环比基准）
 
-    # ---- 1) 上月 Actions 运行统计（按日求和，精确）----
+    # ---- 1) 上月 Actions 运行统计（按日求和，精确；total_count 带过滤封顶 2500）----
+    ok_n, fail_n = -1, -1
+    fail_lines = []
     try:
         ok_n, fail_n = _month_run_counts(prev_start, month_start)
-        total = ok_n + fail_n
-        rate = f"{ok_n / total * 100:.1f}%" if total else "—"
-        lines.append(f"- Actions 运行：成功 {ok_n} 次 / 失败 {fail_n} 次（成功率 {rate}）")
-        if fail_n:
+        if fail_n > 0:
             tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
             hdrs = {"User-Agent": HEADERS["User-Agent"],
                     "Accept": "application/vnd.github+json"}
@@ -2866,36 +2865,39 @@ def _maybe_monthly_report(state):
                     t = dt.strftime("%m-%d %H:%M")
                 except Exception:
                     t = r.get("created_at", "")[5:16].replace("T", " ")
-                lines.append(f"  · #{r.get('run_number')} {t}")
+                fail_lines.append(f"  · #{r.get('run_number')} {t}")
     except Exception as e:
         log("月度统计：Actions 统计获取失败:", repr(e))
-        lines.append("- Actions 运行：统计获取失败（见 Actions 日志）")
 
-    # ---- 2) 上月推送统计（push_log）----
+    # ---- 2) 推送统计（push_log）：本月明细 + 上上月预警数（环比）----
     WARN_KINDS = ("alert", "brief_card", "brief_text", "imminent", "upgraded",
                   "downgraded", "lifted", "alert_card", "alert_track_image",
                   "typhoon_card")
     kind_cnt, level_cnt, type_cnt = {}, {}, {}
-    err_cnt = other_cnt = 0
+    err_cnt = other_cnt = pp_warn = 0
     try:
-        t0 = prev_start.timestamp()
-        t1 = month_start.timestamp()
+        t0, t1 = prev_start.timestamp(), month_start.timestamp()
+        t_pp0, t_pp1 = pp_start.timestamp(), prev_start.timestamp()
         with open(PUSH_LOG, encoding="utf-8") as f:
             for line in f:
                 try:
                     r = json.loads(line)
                     ts = datetime.strptime(r.get("ts", ""), "%Y-%m-%d %H:%M:%S") \
                         .replace(tzinfo=BEIJING).timestamp()
+                    k = r.get("kind", "?")
+                    if t_pp0 <= ts < t_pp1:            # 上上月：只数预警（环比基准）
+                        if k in WARN_KINDS:
+                            pp_warn += 1
+                        continue
                     if not (t0 <= ts < t1):
                         continue
-                    k = r.get("kind", "?")
                     if k in ("weekly_report", "monthly_report"):
                         continue
                     if k in WARN_KINDS:
                         kind_cnt[k] = kind_cnt.get(k, 0) + 1
-                        ex = r.get("extra") or {}
-                        lv = ex.get("level")
-                        ty = ex.get("type")
+                        # push_log 的 record_push 会把 extra 平铺进顶层
+                        lv = r.get("level")
+                        ty = r.get("type")
                         if lv:
                             level_cnt[lv] = level_cnt.get(lv, 0) + 1
                         if ty:
@@ -2908,34 +2910,56 @@ def _maybe_monthly_report(state):
                     continue
     except Exception:
         pass
-    warn_total = sum(kind_cnt.values())
-    lines.append(f"- 预警推送：{warn_total} 条" +
-                 (f"（{ '，'.join(f'{k}×{v}' for k, v in sorted(kind_cnt.items())) }）"
-                  if warn_total else "（本月无预警推送）"))
-    if type_cnt:
-        lines.append("  · 灾种：" + "，".join(f"{k}×{v}" for k, v in
-                     sorted(type_cnt.items(), key=lambda x: -x[1])))
-    if level_cnt:
-        lines.append("  · 等级：" + "，".join(f"{k}×{v}" for k, v in
-                     sorted(level_cnt.items(), key=lambda x: -x[1])))
-    if other_cnt:
-        lines.append(f"- 其他记录：{other_cnt} 条（旧日报/心跳/恢复等非预警）")
-    lines.append(f"- 抓取异常告警：{err_cnt} 次 ｜ 当前连续失败 {state.get('fail_streak', 0)} 轮")
 
-    # ---- 3) Token 倒计时（fine-grained PAT 有效期；换 token 时同步改这里）----
+    # ---- 3) 组装（汇总行 + 分段排版）----
+    warn_total = sum(kind_cnt.values())
+    total_runs = (ok_n + fail_n) if ok_n >= 0 else -1
+    rate = f"{ok_n / total_runs * 100:.1f}%" if total_runs > 0 else "—"
+
+    out = [f"【运维·月度统计】{prev_start.strftime('%Y-%m')}（{prev_start.strftime('%m-%d')} ~ {m_end}）"]
+    if total_runs >= 0:
+        out.append(f"📊 汇总：运行 {total_runs} 次 · 成功率 {rate} · "
+                   f"预警 {warn_total} 条 · 异常 {err_cnt} 次")
+    else:
+        out.append(f"📊 汇总：预警 {warn_total} 条 · 异常 {err_cnt} 次（运行统计获取失败）")
+
+    out.append("▍运行")
+    if total_runs >= 0:
+        out.append(f"- Actions：成功 {ok_n} / 失败 {fail_n}（成功率 {rate}）")
+        out.extend(fail_lines[:5])
+    else:
+        out.append("- Actions：统计获取失败（见 Actions 日志）")
+
+    out.append("▍预警")
+    wl = f"- 预警推送：{warn_total} 条"
+    delta = warn_total - pp_warn
+    if warn_total and kind_cnt:
+        wl += f"（环比上月 {delta:+d}；{ '，'.join(f'{k}×{v}' for k, v in sorted(kind_cnt.items())) }）"
+    else:
+        wl += f"（本月无预警推送，环比上月 {delta:+d}）"
+    out.append(wl)
+    if type_cnt:
+        out.append("  · 灾种：" + "，".join(f"{k}×{v}" for k, v in
+                   sorted(type_cnt.items(), key=lambda x: -x[1])))
+    if level_cnt:
+        out.append("  · 等级：" + "，".join(f"{k}×{v}" for k, v in
+                   sorted(level_cnt.items(), key=lambda x: -x[1])))
+    if other_cnt:
+        out.append(f"- 其他记录：{other_cnt} 条（旧日报/心跳/恢复等非预警）")
+
+    out.append("▍运维")
+    out.append(f"- 抓取异常告警：{err_cnt} 次 ｜ 当前连续失败 {state.get('fail_streak', 0)} 轮")
     days_left = "?"
     try:
         exp = datetime.strptime("2027-01-04", "%Y-%m-%d").replace(tzinfo=BEIJING)
         days_left = str(max(0, (exp - bj).days))
     except Exception:
         pass
-    lines.append(f"- GitHub Token：有效至 2027-01-04（剩余 {days_left} 天）")
-    if not state.get("fail_streak"):
-        lines.append("- 结论：✅ 月度运行正常")
-    else:
-        lines.append("- 结论：⚠️ 当前存在连续失败，请排查")
+    out.append(f"- GitHub Token：有效至 2027-01-04（剩余 {days_left} 天）")
+    out.append("▍结论：" + ("✅ 月度运行正常" if not state.get("fail_streak")
+                            else "⚠️ 当前存在连续失败，请排查"))
 
-    alert_notify("\n".join(lines))
+    alert_notify("\n".join(out))
     record_push("monthly_report", msgtype="text",
                 extra={"month": report_month, "warn": warn_total, "err": err_cnt})
     state["last_monthly_report_month"] = report_month
