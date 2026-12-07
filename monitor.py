@@ -2677,8 +2677,7 @@ def mode_brief():
     ty_hint = _brief_ty_hint()
 
     if not trigger and not ty_hint:
-        log("今日无触发级预警（无橙以上、无台风），简报静默")
-        _maybe_heartbeat(state)
+        log("今日无触发级预警（无橙以上、无台风），简报静默（周一心跳已停用）")
         return
 
     bj = datetime.now(BEIJING)
