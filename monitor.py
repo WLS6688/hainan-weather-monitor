@@ -270,6 +270,8 @@ META_STATE_KEYS = {"last_daily_report_date", "last_error_alert", "had_errors",
 PUSH_LOG = "data/push_log.jsonl"   # 推送审计日志（JSONL，逐条追加，可溯源）
 ARCHIVE_DIR = "data/archive"       # 供人阅读的月度归档（Markdown，随仓库提交）
 WEBHOOK = os.environ.get("WECHAT_WEBHOOK")
+# 运维告警专用通道（监控异常/恢复只发这里，只通知负责人，不进业务群）
+ALERT_WEBHOOK = os.environ.get("ALERT_WEBHOOK")
 BEIJING = timezone(timedelta(hours=8))
 # 抓取异常自告警冷却时间（秒）
 ERROR_ALERT_INTERVAL = 6 * 3600
@@ -318,6 +320,22 @@ def http_post_json(url, payload, timeout=10):
         return resp.read().decode("utf-8")
 
 
+def alert_notify(msg):
+    """运维类告警（监控异常/恢复）：只发 ALERT_WEBHOOK 私有通道，绝不进业务群。
+
+    群里有同事和领导，运维告警会显得"系统不稳定"、造成骚扰；
+    未配置 ALERT_WEBHOOK 时仅写日志，不推送。
+    """
+    if not ALERT_WEBHOOK:
+        log("[运维告警·仅记日志]", msg)
+        return
+    try:
+        http_post_json(ALERT_WEBHOOK, {"msgtype": "text", "text": {"content": msg}},
+                       timeout=10)
+    except Exception as e:
+        log("运维告警发送失败:", repr(e))
+
+
 def nmc_get_json(url):
     """拉取 nmc 台风接口（返回 JSONP，需去壳）。失败返回 None。"""
     raw = http_get(url, {"User-Agent": HEADERS["User-Agent"],
@@ -328,12 +346,23 @@ def nmc_get_json(url):
     return json.loads(m.group(1))
 
 
+UA_POOL = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:124.0) Gecko/20100101 Firefox/124.0",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+]
+
+
 def fetch(adcode, tries=4):
-    """拉取某 adcode 的预警；失败返回 None（与空列表区分）。"""
+    """拉取某 adcode 的预警；失败返回 None（与空列表区分）。
+    重试时轮换 User-Agent，降低被限流/拉黑概率。"""
     url = f"{API}?adcode={adcode}"
     for i in range(tries):
         try:
-            raw = http_get(url, HEADERS, timeout=15)
+            h = dict(HEADERS)
+            h["User-Agent"] = UA_POOL[i % len(UA_POOL)]
+            raw = http_get(url, h, timeout=15)
             d = json.loads(raw)
             return d.get("data") or []
         except Exception as e:
@@ -2278,16 +2307,16 @@ def mode_poll():
     if real_failure:
         last_err = state.get("last_error_alert", 0.0) or 0.0
         if now - last_err >= ERROR_ALERT_INTERVAL:
-            ok = wechat_markdown("> **监控异常提醒**\n"
-                                 "> 气象预警数据连续获取失败，请检查接口或网络连通性。\n"
-                                 "> 错误：" + "；".join(errors) + f"\n> 已连续失败 {fs} 轮")
-            record_push("error", msgtype="markdown",
-                        extra={"fail_streak": fs, "errors": errors, "ok": ok})
+            msg = ("【运维·监控异常】气象预警数据连续获取失败，请检查接口/网络。\n"
+                   "错误：" + "；".join(errors) + f"\n已连续失败 {fs} 轮")
+            alert_notify(msg)   # 只通知负责人，绝不进业务群
+            record_push("error", msgtype="alert_webhook",
+                        extra={"fail_streak": fs, "errors": errors})
             state["last_error_alert"] = now
             changed = True
     if (not real_failure) and state.get("had_errors"):
-        ok = wechat_markdown("> **监控恢复正常**\n> 气象预警数据已可正常获取。")
-        record_push("recovered", msgtype="markdown", extra={"ok": ok})
+        alert_notify("【运维·监控恢复正常】气象预警数据已可正常获取。")
+        record_push("recovered", msgtype="alert_webhook", extra={})
         changed = True
     state["had_errors"] = bool(real_failure)
 
