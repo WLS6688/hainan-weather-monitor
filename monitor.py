@@ -266,7 +266,7 @@ STATE_FILE = "state.json"
 # 否则元数据变动会被误判成"某条预警解除"并推送解除通知。
 META_STATE_KEYS = {"last_daily_report_date", "last_error_alert", "had_errors",
                    "fail_streak", "imminent_alerted", "disturbance_alerted",
-                   "last_brief_date", "last_heartbeat_date",
+                   "last_brief_date", "last_heartbeat_date", "last_weekly_report_date",
                    "_dist_last_check", "_last_crash"}
 PUSH_LOG = "data/push_log.jsonl"   # 推送审计日志（JSONL，逐条追加，可溯源）
 ARCHIVE_DIR = "data/archive"       # 供人阅读的月度归档（Markdown，随仓库提交）
@@ -2350,6 +2350,12 @@ def mode_poll():
     except Exception as e:
         log("每日报告补发失败:", repr(e))
 
+    # 每周一次系统自检周报（周一 08:00 后，发运维私有通道）
+    try:
+        _maybe_weekly_report(state)
+    except Exception as e:
+        log("周自检报告失败:", repr(e))
+
 
 def pick_primary_typhoon():
     """返回对海南影响最直接的活跃台风 det（dict，含 cn 字段），无则返回 None。"""
@@ -2658,6 +2664,108 @@ def _maybe_heartbeat(state):
         save_state(state)
         commit_state()
         log("周报心跳已发送")
+
+
+def _maybe_weekly_report(state):
+    """每周一 08:00 后发一次系统自检周报到 ALERT_WEBHOOK（运维私有通道，不进业务群）。
+
+    内容：近 7 天 Actions 运行成败统计（含失败明细）、预警推送统计、抓取健康、Token 倒计时。
+    """
+    if not ALERT_WEBHOOK:
+        return
+    bj = datetime.now(BEIJING)
+    if bj.weekday() != 0 or bj.hour < 8:      # 仅周一 08:00 后
+        return
+    today = bj.strftime("%Y-%m-%d")
+    if state.get("last_weekly_report_date") == today:
+        return
+
+    week_ago = (bj - timedelta(days=7)).strftime("%m-%d")
+
+    # ---- 1) 近 7 天 GitHub Actions 运行统计（优先 GH_TOKEN，缺失则匿名；public 仓库可读）----
+    since = (bj - timedelta(days=7)).strftime("%Y-%m-%d")
+    ok_n = fail_n = -1
+    fail_lines = []
+    try:
+        tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        hdrs = {"User-Agent": HEADERS["User-Agent"],
+                "Accept": "application/vnd.github+json"}
+        if tok:
+            hdrs["Authorization"] = "Bearer " + tok
+        repo = os.environ.get("GITHUB_REPOSITORY", "WLS6688/hainan-weather-monitor")
+
+        def _count(status):
+            u = (f"https://api.github.com/repos/{repo}/actions/runs"
+                 f"?per_page=1&status={status}&created=%3E%3D{since}")
+            return int(json.loads(http_get(u, hdrs, timeout=15)).get("total_count", 0))
+
+        ok_n = _count("success")
+        fail_n = _count("failure")
+        d = json.loads(http_get(
+            f"https://api.github.com/repos/{repo}/actions/runs"
+            f"?per_page=5&status=failure&created=%3E%3D{since}", hdrs, timeout=15))
+        for r in d.get("workflow_runs", []):
+            t = r.get("created_at", "")[5:16].replace("T", " ")
+            fail_lines.append(f"  · #{r.get('run_number')} {t}")
+    except Exception as e:
+        log("周自检：Actions 统计获取失败:", repr(e))
+
+    # ---- 2) 近 7 天推送统计（push_log）----
+    kind_cnt = {}
+    err_cnt = 0
+    try:
+        cutoff = (bj - timedelta(days=7)).timestamp()
+        with open(PUSH_LOG, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                    ts = datetime.strptime(r.get("ts", ""), "%Y-%m-%d %H:%M:%S") \
+                        .replace(tzinfo=BEIJING).timestamp()
+                    if ts >= cutoff:
+                        k = r.get("kind", "?")
+                        kind_cnt[k] = kind_cnt.get(k, 0) + 1
+                        if k == "error":
+                            err_cnt += 1
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    push_total = sum(v for k, v in kind_cnt.items()
+                     if k not in ("weekly_report",))
+
+    # ---- 3) Token 倒计时（fine-grained PAT 有效期；换 token 时同步改这里）----
+    days_left = "?"
+    try:
+        exp = datetime.strptime("2027-01-04", "%Y-%m-%d").replace(tzinfo=BEIJING)
+        days_left = str(max(0, (exp - bj).days))
+    except Exception:
+        pass
+
+    # ---- 汇总 ----
+    lines = [f"【运维·系统周自检】{week_ago} ~ {bj.strftime('%m-%d')}"]
+    if ok_n >= 0 and fail_n >= 0:
+        lines.append(f"- Actions 运行：成功 {ok_n} 次 / 失败 {fail_n} 次（近7天）")
+        lines.extend(fail_lines[:5])
+    else:
+        lines.append("- Actions 运行：统计获取失败（见 Actions 日志）")
+    lines.append(f"- 预警推送：{push_total} 条" +
+                 (f"（{ '，'.join(f'{k}×{v}' for k, v in sorted(kind_cnt.items()) if k not in ('weekly_report', 'error')) }）"
+                  if push_total else ""))
+    lines.append(f"- 抓取异常告警：{err_cnt} 次 ｜ 当前连续失败 {state.get('fail_streak', 0)} 轮")
+    lines.append(f"- GitHub Token：有效至 2027-01-04（剩余 {days_left} 天）")
+    if fail_n == 0 and not state.get("fail_streak"):
+        lines.append("- 结论：✅ 系统运行正常")
+    else:
+        lines.append("- 结论：⚠️ 存在失败/异常，请点开 Actions 日志排查")
+
+    alert_notify("\n".join(lines))
+    record_push("weekly_report", msgtype="text",
+                extra={"runs_ok": ok_n, "runs_fail": fail_n,
+                       "push_total": push_total, "err": err_cnt})
+    state["last_weekly_report_date"] = today
+    save_state(state)
+    commit_state()
+    log("周自检报告已发送")
 
 
 def mode_brief():
