@@ -157,3 +157,4 @@
 {"ts": "2026-12-07 02:52:42", "kind": "error", "msgtype": "markdown", "fail_streak": 40, "errors": ["区县 澄迈(469023) 获取失败", "省级(46) 获取失败"], "ok": true}
 {"ts": "2026-12-07 09:01:05", "kind": "recovered", "msgtype": "markdown", "ok": true}
 {"ts": "2026-12-07 09:11:10", "kind": "heartbeat", "msgtype": "text"}
+{"ts": "2026-12-07 10:54:35", "kind": "weekly_report", "msgtype": "text", "runs_ok": 2467, "runs_fail": 11, "push_total": 12, "err": 4}

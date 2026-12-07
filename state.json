@@ -5,7 +5,8 @@
   "fail_streak": 0,
   "imminent_alerted": {},
   "disturbance_alerted": {},
-  "_dist_last_check": 1796604731.2519433,
+  "_dist_last_check": 1796612067.0858488,
   "_typhoon_card_pushed": {},
-  "last_heartbeat_date": "2026-12-07"
+  "last_heartbeat_date": "2026-12-07",
+  "last_weekly_report_date": "2026-12-07"
 }
