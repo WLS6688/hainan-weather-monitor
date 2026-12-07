@@ -266,6 +266,7 @@ STATE_FILE = "state.json"
 # 否则元数据变动会被误判成"某条预警解除"并推送解除通知。
 META_STATE_KEYS = {"last_daily_report_date", "last_error_alert", "had_errors",
                    "fail_streak", "imminent_alerted", "disturbance_alerted",
+                   "last_brief_date", "last_heartbeat_date",
                    "_dist_last_check", "_last_crash"}
 PUSH_LOG = "data/push_log.jsonl"   # 推送审计日志（JSONL，逐条追加，可溯源）
 ARCHIVE_DIR = "data/archive"       # 供人阅读的月度归档（Markdown，随仓库提交）
@@ -2225,6 +2226,8 @@ def mode_poll():
     lifted = 0
     for rid in removed_ids:
         old = state.get(rid, {})
+        if not isinstance(old, dict):   # 兜底：元数据键漏配时不崩，跳过即可
+            continue
         if old.get("is_sea"):
             continue
         if old.get("pushed"):
@@ -2259,6 +2262,8 @@ def mode_poll():
             log(f"[解除] 通知: {old.get('headline', '')}")
 
     for rid in removed_ids:
+        if not isinstance(state.get(rid), dict):   # 兜底：不误删元数据键
+            continue
         state.pop(rid, None)
         changed = True
 
