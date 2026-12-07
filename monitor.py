@@ -2705,7 +2705,13 @@ def _maybe_weekly_report(state):
             f"https://api.github.com/repos/{repo}/actions/runs"
             f"?per_page=5&status=failure&created=%3E%3D{since}", hdrs, timeout=15))
         for r in d.get("workflow_runs", []):
-            t = r.get("created_at", "")[5:16].replace("T", " ")
+            # created_at 是 UTC，转北京时间显示
+            try:
+                dt = datetime.strptime(r.get("created_at", "")[:19], "%Y-%m-%dT%H:%M:%S") \
+                    .replace(tzinfo=timezone.utc).astimezone(BEIJING)
+                t = dt.strftime("%m-%d %H:%M")
+            except Exception:
+                t = r.get("created_at", "")[5:16].replace("T", " ")
             fail_lines.append(f"  · #{r.get('run_number')} {t}")
     except Exception as e:
         log("周自检：Actions 统计获取失败:", repr(e))
@@ -2732,6 +2738,12 @@ def _maybe_weekly_report(state):
         pass
     push_total = sum(v for k, v in kind_cnt.items()
                      if k not in ("weekly_report",))
+    # 口径：真预警类（进了业务群的）与运维/其他分开统计，避免旧日报/恢复告警混入"预警推送"
+    WARN_KINDS = ("alert", "brief_card", "brief_text", "imminent", "upgraded",
+                  "downgraded", "lifted", "alert_card", "alert_track_image",
+                  "typhoon_card")
+    warn_cnt = sum(v for k, v in kind_cnt.items() if k in WARN_KINDS)
+    other_cnt = push_total - warn_cnt - err_cnt
 
     # ---- 3) Token 倒计时（fine-grained PAT 有效期；换 token 时同步改这里）----
     days_left = "?"
@@ -2748,9 +2760,11 @@ def _maybe_weekly_report(state):
         lines.extend(fail_lines[:5])
     else:
         lines.append("- Actions 运行：统计获取失败（见 Actions 日志）")
-    lines.append(f"- 预警推送：{push_total} 条" +
-                 (f"（{ '，'.join(f'{k}×{v}' for k, v in sorted(kind_cnt.items()) if k not in ('weekly_report', 'error')) }）"
-                  if push_total else ""))
+    lines.append(f"- 预警推送：{warn_cnt} 条" +
+                 (f"（{ '，'.join(f'{k}×{v}' for k, v in sorted(kind_cnt.items()) if k in WARN_KINDS) }）"
+                  if warn_cnt else "（本周无预警推送）"))
+    if other_cnt > 0:
+        lines.append(f"- 其他记录：{other_cnt} 条（旧日报/心跳/恢复等非预警）")
     lines.append(f"- 抓取异常告警：{err_cnt} 次 ｜ 当前连续失败 {state.get('fail_streak', 0)} 轮")
     lines.append(f"- GitHub Token：有效至 2027-01-04（剩余 {days_left} 天）")
     if fail_n == 0 and not state.get("fail_streak"):
