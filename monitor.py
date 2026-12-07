@@ -338,6 +338,32 @@ def alert_notify(msg):
         log("运维告警发送失败:", repr(e))
 
 
+ERROR_ALERT_COOLDOWN = 7200  # 同类内部异常上报的最小间隔（秒），防每 10 分钟刷屏
+_ERR_CACHE_GLOBAL = {}       # 进程内去重缓存（无 state 时用；Actions 每轮新进程）
+
+
+def alert_error(where, err, state=None):
+    """内部异常/数据异常统一上报：只发 ALERT_WEBHOOK 个人群，绝不进业务群。
+
+    同类异常（按 where 去重）2 小时内只报一次；传 state 可跨轮持久去重
+    （Actions 每轮是新进程，进程内缓存无法跨轮，持久化到 state["_err_alert_cache"]）。
+    """
+    try:
+        now = time.time()
+        cache = state.setdefault("_err_alert_cache", {}) if state is not None \
+            else _ERR_CACHE_GLOBAL
+        if now - (cache.get(where) or 0) < ERROR_ALERT_COOLDOWN:
+            log(f"[异常上报去重] {where}")
+            return
+        cache[where] = now
+        for k in [k for k, v in cache.items()
+                  if now - v > ERROR_ALERT_COOLDOWN * 4]:
+            cache.pop(k, None)
+        alert_notify(f"【运维·内部异常】{where}\n{str(err)[:400]}")
+    except Exception as e:
+        log("alert_error 上报失败:", repr(e))
+
+
 def nmc_get_json(url):
     """拉取 nmc 台风接口（返回 JSONP，需去壳）。失败返回 None。"""
     raw = http_get(url, {"User-Agent": HEADERS["User-Agent"],
@@ -509,6 +535,8 @@ def parse(w):
         "description": desc,
         "is_sea": is_sea,
         "raw_extra": {"type": raw_type} if raw_type else {},
+        # 官方标题正则没打中、靠关键词兜底解析出来 = 上游格式可能有变，值得提醒
+        "fallback_parse": m is None,
     }
 
 
@@ -805,6 +833,7 @@ def wechat_markdown(content):
         return True
     except Exception as e:
         log("推送失败:", e)
+        alert_error("wechat_markdown", repr(e))
         return False
 
 
@@ -824,6 +853,7 @@ def wechat_text(content, mention_list=None, mention_mobile=None):
         return True
     except Exception as e:
         log("text 推送失败:", e)
+        alert_error("wechat_text", repr(e))
         return False
 
 
@@ -840,6 +870,7 @@ def wechat_image(png_bytes):
         return True
     except Exception as e:
         log("路径图推送失败:", e)
+        alert_error("wechat_image", repr(e))
         return False
 
 
@@ -854,6 +885,7 @@ def wechat_template_card(card):
         return True
     except Exception as e:
         log("template_card 推送失败:", e)
+        alert_error("wechat_template_card", repr(e))
         return False
 
 
@@ -2080,6 +2112,7 @@ def mode_poll():
     except Exception as e:
         log("collect 异常:", repr(e))
         active, errors = [], [f"collect 异常: {e}"]
+        alert_error("poll.collect", repr(e), state)
 
     # 稳定键集合（不含 id 里的发布时刻）；元数据键一律排除，避免被误判为"预警解除"
     active_keys = {a["key"] for a in active}
@@ -2111,6 +2144,11 @@ def mode_poll():
                 pending.append((a, False, a["key"]))
             changed = True
             log(f"[新]{'待推送' if will_push else '记录'}: {a['headline']}")
+            # 官方标题正则没打中、靠关键词兜底才解析出来 -> 上游数据格式可能有变
+            if a.get("fallback_parse"):
+                alert_error("parse_fallback",
+                            f"官方预警标题格式可能有变（正则未命中，关键词兜底解析）：{a['headline']}",
+                            state)
             continue
 
         # 已有预警：比对"内容指纹"（已归一化，继续发布不算变化）
@@ -2277,6 +2315,7 @@ def mode_poll():
         log("check_imminent 异常:", repr(e))
         state["_last_crash"] = {"at": datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M:%S"),
                                 "where": "check_imminent", "err": repr(e)}
+        alert_error("check_imminent", repr(e), state)
         changed = True
     # 热带扰动物理监测实时补充（非官方，每天≤1次）
     try:
@@ -2284,6 +2323,7 @@ def mode_poll():
             changed = True
     except Exception as e:
         log("check_disturbance 异常:", repr(e))
+        alert_error("check_disturbance", repr(e), state)
         changed = True
 
     # 台风路径卡片（周期性快照，每3小时给影响海南的台风推一张官方图卡片）
@@ -2294,6 +2334,7 @@ def mode_poll():
         log("check_typhoon_card 异常:", repr(e))
         state["_last_crash"] = {"at": datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M:%S"),
                                 "where": "check_typhoon_card", "err": repr(e)}
+        alert_error("check_typhoon_card", repr(e), state)
         changed = True
 
     # 抓取异常自告警（容忍偶发失败，避免凌晨维护窗口/境外链路抖动误报）
@@ -2332,8 +2373,10 @@ def mode_poll():
             save_state(state)
             if not commit_state():
                 log("警告：本轮状态未落盘，下一轮可能重复推送解除通知")
+                alert_error("state_commit", "本轮状态未落盘，下一轮可能重复推送解除通知", state)
     except Exception as e:
         log("state 保存失败:", repr(e))
+        alert_error("state_save", repr(e), state)
     log(f"本轮：活跃预警 {len(active)} 条，新推送/提醒 {pushed} 条，"
         f"解除 {lifted} 条，错误 {len(errors)}")
     for e in errors:
@@ -2350,18 +2393,21 @@ def mode_poll():
             mode_brief()
     except Exception as e:
         log("每日报告补发失败:", repr(e))
+        alert_error("brief.catchup", repr(e), state)
 
     # 每周一次系统自检周报（周一 08:00 后，发运维私有通道）
     try:
         _maybe_weekly_report(state)
     except Exception as e:
         log("周自检报告失败:", repr(e))
+        alert_error("weekly_report", repr(e), state)
 
     # 每月初一次统计月报（1 日 08:00 后，发运维私有通道）
     try:
         _maybe_monthly_report(state)
     except Exception as e:
         log("月度统计报告失败:", repr(e))
+        alert_error("monthly_report", repr(e), state)
 
 
 def pick_primary_typhoon():
@@ -2984,6 +3030,7 @@ def mode_brief():
     except Exception as e:
         log("collect 异常:", repr(e))
         active, errors = [], [f"collect 异常: {e}"]
+        alert_error("brief.collect", repr(e), state)
     land = [a for a in active if not a["is_sea"]]
     trigger = [a for a in land
                if _BRIEF_ORDER.get(a["level"], 0) >= 3 or a.get("type") == "台风"]
@@ -3018,6 +3065,7 @@ def mode_brief():
                             extra={"level": level, "type": type_, "n": len(trigger)})
         except Exception as e:
             log("风险简报卡渲染/发送失败，回退文本:", repr(e))
+            alert_error("brief.render", repr(e), state)
 
         if not sent:
             rows = "；".join(f"{a['level']}{a['type']}" for a in trigger[:6])
@@ -3043,6 +3091,7 @@ def mode_brief():
         check_typhoon_card(state)
     except Exception as e:
         log("台风路径卡异常:", repr(e))
+        alert_error("brief.typhoon_card", repr(e), state)
 
     if sent:
         state["last_brief_date"] = today
