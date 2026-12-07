@@ -70,6 +70,7 @@ jobs:
           NIGHT_DUTY_MOBILES: ${{ secrets.NIGHT_DUTY_MOBILES }}
           # 并发自检用：GITHUB_RUN_ID / GITHUB_REPOSITORY 由 Actions 自动注入，无需声明
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
         run: |
           sched="${{ github.event.schedule }}"
           input_mode="${{ github.event.inputs.mode }}"
