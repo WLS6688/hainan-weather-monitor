@@ -6,5 +6,6 @@
   "imminent_alerted": {},
   "disturbance_alerted": {},
   "_dist_last_check": 1796604731.2519433,
-  "_typhoon_card_pushed": {}
+  "_typhoon_card_pushed": {},
+  "last_heartbeat_date": "2026-12-07"
 }
