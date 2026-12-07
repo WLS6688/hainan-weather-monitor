@@ -2597,6 +2597,9 @@ def _maybe_heartbeat(state):
             for line in f:
                 try:
                     r = json.loads(line)
+                    # 只看"预警类"推送；系统异常/恢复/心跳本身不算"本周有事"
+                    if r.get("kind") in ("error", "recovered", "heartbeat"):
+                        continue
                     ts = datetime.strptime(r.get("ts", ""), "%Y-%m-%d %H:%M:%S") \
                         .replace(tzinfo=BEIJING).timestamp()
                     if ts >= cutoff:
