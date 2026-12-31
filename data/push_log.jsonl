@@ -178,3 +178,4 @@
 {"ts": "2026-12-31 01:02:16", "kind": "recovered", "msgtype": "alert_webhook"}
 {"ts": "2026-12-31 02:21:11", "kind": "recovered", "msgtype": "alert_webhook"}
 {"ts": "2026-12-31 21:02:01", "kind": "error", "msgtype": "alert_webhook", "fail_streak": 3, "errors": ["区县 澄迈(469023) 获取失败", "省级(46) 获取失败"]}
+{"ts": "2027-01-01 02:01:11", "kind": "recovered", "msgtype": "alert_webhook"}
