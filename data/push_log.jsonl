@@ -182,3 +182,4 @@
 {"ts": "2027-01-01 08:01:39", "kind": "monthly_report", "msgtype": "text", "month": "2026-12", "warn": 0, "err": 11}
 {"ts": "2027-01-01 19:52:11", "kind": "error", "msgtype": "alert_webhook", "fail_streak": 3, "errors": ["区县 澄迈(469023) 获取失败", "省级(46) 获取失败"]}
 {"ts": "2027-01-02 02:00:54", "kind": "recovered", "msgtype": "alert_webhook"}
+{"ts": "2027-01-02 22:42:07", "kind": "error", "msgtype": "alert_webhook", "fail_streak": 3, "errors": ["区县 澄迈(469023) 获取失败", "省级(46) 获取失败"]}
